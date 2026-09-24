@@ -13,33 +13,42 @@
 # limitations under the License.
 
 import os.path
-import warnings
 from itertools import islice
-from pyasn1.compat.octets import null
+
+from pysnmp.proto import rfc1902, rfc1905
+from pysnmp.hlapi.v3arch.asyncio import *
+from pysnmp.smi.builder import DirMibSource
+from pysnmp.smi import view
+from pysnmp.smi.rfc1902 import ObjectIdentity
+
+from .pysnmp_sync_adapter.sync_adapters import (
+    get_cmd_sync,
+    next_cmd_sync,
+    set_cmd_sync,
+    bulk_cmd_sync,
+    walk_cmd_sync,
+    bulk_walk_cmd_sync,
+    create_transport,
+    parallel_get_sync,
+    cluster_varbinds
+)
 from robot.utils.connectioncache import ConnectionCache
+from robot.api import logger
 
 from .traps import _Traps
 from . import utils
-from . import __version__
-
-with warnings.catch_warnings():
-    warnings.filterwarnings("ignore", category=DeprecationWarning)
-    from pysnmp.smi import builder
-    from pysnmp.entity import engine
-    from pysnmp.entity.rfc3413.oneliner import cmdgen
-    from pyasn1.type import univ
-    from pysnmp.proto import rfc1902, rfc1905
-
+# from . import __version__
 
 class _SnmpConnection:
 
-    def __init__(self, authentication, transport_target, context_name=null):
-        eng = engine.SnmpEngine()
-        self.builder = eng.msgAndPduDsp.mibInstrumController.mibBuilder
+    def __init__(self, authentication, transport_target, context_name=b''):
+        eng = SnmpEngine()
+        # self.builder = eng.msgAndPduDsp.mibInstrumController.get_mib_builder()
+        self.builder = eng.get_mib_builder()
 
-        self.cmd_gen = cmdgen.CommandGenerator(eng)
+        self.snmp_engine = eng
         self.authentication_data = authentication
-        self.context_name = context_name
+        self.context_name = ContextData(contextName=context_name)
         self.transport_target = transport_target
 
         self.prefetched_table = {}
@@ -51,8 +60,8 @@ class _SnmpConnection:
 
 class SnmpLibrary(_Traps):
     AGENT_NAME = 'robotframework agent'
-    ROBOT_LIBRARY_VERSION = __version__
-    ROBOT_LIBRARY_SCOPE = 'TEST SUITE'
+    # ROBOT_LIBRARY_VERSION = __version__
+    ROBOT_LIBRARY_SCOPE = 'SUITE'
 
     def __init__(self):
         _Traps.__init__(self)
@@ -73,7 +82,6 @@ class SnmpLibrary(_Traps):
         for switching between connections, similarly as the index. See `Switch
         Connection` for more details about that.
         """
-
         host = str(host)
         port = int(port)
         timeout = float(timeout)
@@ -82,10 +90,9 @@ class SnmpLibrary(_Traps):
         if alias:
             alias = str(alias)
 
-        authentication_data = cmdgen.CommunityData(self.AGENT_NAME,
+        authentication_data = CommunityData(self.AGENT_NAME,
                                                    community_string)
-        transport_target = cmdgen.UdpTransportTarget(
-                                        (host, port), timeout, retries)
+        transport_target = create_transport(UdpTransportTarget, (host, port), timeout, retries)
 
         connection = _SnmpConnection(authentication_data, transport_target)
         self._active_connection = connection
@@ -100,7 +107,7 @@ class SnmpLibrary(_Traps):
                                 authentication_protocol=None,
                                 encryption_protocol=None, port=161,
                                 timeout=1.0, retries=5, alias=None,
-                                context_name=null):
+                                context_name=b''):
         """Opens a new SNMP v3 Connection to the given host.
 
         If no `port` is given, the default port 161 is used.
@@ -137,9 +144,9 @@ class SnmpLibrary(_Traps):
 
         try:
             authentication_protocol = {
-                None: cmdgen.usmNoAuthProtocol,
-                'MD5': cmdgen.usmHMACMD5AuthProtocol,
-                'SHA': cmdgen.usmHMACSHAAuthProtocol
+                None: usmNoAuthProtocol,
+                'MD5': usmHMACMD5AuthProtocol,
+                'SHA': usmHMACSHAAuthProtocol
             }[authentication_protocol]
         except KeyError:
             raise RuntimeError('Invalid authentication protocol %s' %
@@ -150,25 +157,25 @@ class SnmpLibrary(_Traps):
 
         try:
             encryption_protocol = {
-                None: cmdgen.usmNoPrivProtocol,
-                'DES': cmdgen.usmDESPrivProtocol,
-                '3DES': cmdgen.usm3DESEDEPrivProtocol,
-                'AES128': cmdgen.usmAesCfb128Protocol,
-                'AES192': cmdgen.usmAesCfb192Protocol,
-                'AES256': cmdgen.usmAesCfb256Protocol,
+                None: usmNoPrivProtocol,
+                'DES': usmDESPrivProtocol,
+                '3DES': usm3DESEDEPrivProtocol,
+                'AES128': usmAesCfb128Protocol,
+                'AES192': usmAesCfb192Protocol,
+                'AES256': usmAesCfb256Protocol,
             }[encryption_protocol]
         except KeyError:
             raise RuntimeError('Invalid encryption protocol %s' %
                                encryption_protocol)
 
-        authentication_data = cmdgen.UsmUserData(
+        authentication_data = UsmUserData(
                                     user,
                                     password,
                                     encryption_password,
                                     authentication_protocol,
                                     encryption_protocol)
 
-        transport_target = cmdgen.UdpTransportTarget(
+        transport_target = UdpTransportTarget.create(
                                         (host, port), timeout, retries)
 
         conn = _SnmpConnection(authentication_data, transport_target, context_name)
@@ -215,14 +222,23 @@ class SnmpLibrary(_Traps):
         | Add MIB Search Path | /usr/share/mibs/ |
         """
 
-        self._info('Adding MIB path %s' % (path,))
+        logger.info('Adding MIB path %s' % (path,))
         if not os.path.exists(path):
             raise RuntimeError('Path "%s" does not exist' % path)
 
-        paths = self._active_connection.builder.getMibPath()
-        paths += (path, )
-        self._debug('New paths: %s' % ' '.join(paths))
-        self._active_connection.builder.setMibPath(*paths)
+        # paths = self._active_connection.builder.getMibPath()
+        # paths += (path, )
+        # logger.debug('New paths: %s' % ' '.join(paths))
+        # self._active_connection.builder.setMibPath(*paths)
+        mib_source = DirMibSource(path)
+        self._active_connection.builder.add_mib_sources(mib_source)
+        # Add MIB view controller to snmp connection (need to have it passed 
+        # through wrapper get_cmd_sync)
+        mib_view_controller = view.MibViewController(self._active_connection.builder)
+        self._active_connection.snmp_engine.mibViewController = mib_view_controller
+        self._active_connection.snmp_engine.cache['mibViewController'] = mib_view_controller
+        logger.debug(self._active_connection.builder.get_mib_sources())
+
 
     def preload_mibs(self, *names):
         """Preloads MIBs.
@@ -238,26 +254,25 @@ class SnmpLibrary(_Traps):
         Note: Preloading all MIBs take a long time.
         """
         if len(names):
-            self._info('Preloading MIBs %s' % ' '.join(list(names)))
+            logger.info('Preloading MIBs %s' % ' '.join(list(names)))
         else:
-            self._info('Preloading all available MIBs')
-        self._active_connection.builder.loadModules(*names)
+            logger.info('Preloading all available MIBs')
+        self._active_connection.builder.load_modules(*names)
 
     def _get(self, oid, idx=(0,), expect_string=False):
-
         if self._active_connection is None:
             raise RuntimeError('No transport host set')
+    
+        mib_view = view.MibViewController(self._active_connection.builder)
+        o_identitity=utils.build_object_identity(oid, mib_view, idx)
+        resolved_oid=ObjectType(o_identitity)
 
-        idx = utils.parse_idx(idx)
-        oid = utils.parse_oid(oid) + idx
-
-        error_indication, error, _, var = \
-            self._active_connection.cmd_gen.getCmd(
-                self._active_connection.authentication_data,
-                self._active_connection.transport_target,
-                oid,
-                contextName=self._active_connection.context_name
-            )
+        error_indication, error, _, var =  get_cmd_sync(
+            self._active_connection.snmp_engine,
+            self._active_connection.authentication_data,
+            self._active_connection.transport_target,
+            self._active_connection.context_name,
+            resolved_oid)
 
         if error_indication is not None:
             raise RuntimeError('SNMP GET failed: %s' % error_indication)
@@ -266,20 +281,13 @@ class SnmpLibrary(_Traps):
 
         oid, obj = var[0]
 
-        if isinstance(obj, rfc1905.NoSuchInstance):
+        if isinstance(obj, rfc1905.NoSuchObject):
             raise RuntimeError('Object with OID %s not found' %
                                utils.format_oid(oid))
 
-        if expect_string:
-            if not univ.OctetString().isSuperTypeOf(obj):
-                raise RuntimeError('Returned value is not an octetstring')
-            value = str(obj)
-        elif univ.OctetString().isSuperTypeOf(obj):
-            value = obj.asNumbers()
-        else:
-            value = obj.prettyOut(obj)
+        value = utils.format_value(obj, expect_string)
 
-        self._info('OID %s has value %s' % (utils.format_oid(oid), value))
+        logger.debug('OID %s has value %s' % (utils.format_oid(oid), value))
 
         return value
 
@@ -296,6 +304,7 @@ class SnmpLibrary(_Traps):
         | ${value}=  | Get | sysDescr | |
         | ${value}=  | Get | ifDescr | 2 |
         """
+        logger.info('Get at OID %s with index %s' % (oid, idx))
         return self._get(oid, idx)
 
     def get_display_string(self, oid, idx=(0,)):
@@ -307,21 +316,28 @@ class SnmpLibrary(_Traps):
         return self._get(oid, idx, expect_string=True)
 
     def _set(self, *oid_values):
-        for oid, value in oid_values:
-            self._info('Setting OID %s to %s' % (utils.format_oid(oid), value))
 
-        error_indication, error, _, var = \
-            self._active_connection.cmd_gen.setCmd(
-                self._active_connection.authentication_data,
-                self._active_connection.transport_target,
-                *oid_values,
-                contextName=self._active_connection.context_name
-            )
+        error_indication, error, _, vars =  set_cmd_sync(
+            self._active_connection.snmp_engine,
+            self._active_connection.authentication_data,
+            self._active_connection.transport_target,
+            self._active_connection.context_name,
+            *oid_values)
 
         if error_indication is not None:
             raise RuntimeError('SNMP SET failed: %s' % error_indication)
         if error != 0:
             raise RuntimeError('SNMP SET failed: %s' % error.prettyPrint())
+
+        logger.debug(vars)
+        oids = list()
+        for oid, obj in vars:
+            oid = utils.format_oid(oid)
+            obj = utils.format_value(obj)
+            logger.debug('OID %s has set to value %s' % (oid, obj))
+            oids.append((oid, obj))
+
+        return oids
 
     def set(self, oid, value, idx=(0,)):
         """Does a SNMP SET request.
@@ -342,9 +358,10 @@ class SnmpLibrary(_Traps):
         if self._active_connection is None:
             raise RuntimeError('No transport host set')
 
-        idx = utils.parse_idx(idx)
-        oid = utils.parse_oid(oid) + idx
-        self._set((oid, value))
+        mib_view = view.MibViewController(self._active_connection.builder)
+        o_identitity=utils.build_object_identity(oid, mib_view, idx)
+        oid_value=ObjectType(o_identitity, value)
+        return self._set((oid_value))
 
     def set_many(self, *oid_value_pairs):
         """ Does a SNMP SET request with multiple values.
@@ -375,47 +392,53 @@ class SnmpLibrary(_Traps):
                     idx = args.pop(0)[4:]
                 else:
                     idx = (0,)
-                idx = utils.parse_idx(idx)
-                oid = utils.parse_oid(oid) + idx
-                oid_values.append((oid, value))
+
+                mib_view = view.MibViewController(self._active_connection.builder)
+                o_identitity=utils.build_object_identity(oid, mib_view, idx)
+                oid_value=ObjectType(o_identitity, value)
+                oid_values.append(oid_value)
         except IndexError:
             raise RuntimeError('Invalid OID/value(/index) format')
         if len(oid_values) < 1:
             raise RuntimeError('You must specify at least one OID/value pair')
 
-        self._set(*oid_values)
+        return self._set(*oid_values)
 
-    def walk(self, oid):
+    def walk(self, oid, lexicographicMode = False, pretty = False):
         """Does a SNMP WALK request and returns the result as OID list."""
 
         if self._active_connection is None:
             raise RuntimeError('No transport host set')
 
-        self._info('Walk starts at OID %s' % (oid, ))
-        oid = utils.parse_oid(oid)
+        logger.info('Walk starts at OID %s' % (oid,))
+        mib_view = view.MibViewController(self._active_connection.builder)
+        o_identitity=utils.build_object_identity(oid, mib_view)
+        parsed_oid=ObjectType(o_identitity)
 
-        error_indication, error, _, var_bind_table = \
-            self._active_connection.cmd_gen.nextCmd(
-                self._active_connection.authentication_data,
-                self._active_connection.transport_target,
-                oid,
-                contextName=self._active_connection.context_name
-            )
+        walk_queries = walk_cmd_sync(
+            self._active_connection.snmp_engine,
+            self._active_connection.authentication_data,
+            self._active_connection.transport_target,
+            self._active_connection.context_name,
+            parsed_oid,
+            lexicographicMode=lexicographicMode)
 
-        if error_indication:
-            raise RuntimeError('SNMP WALK failed: %s' % error_indication)
-        if error != 0:
-            raise RuntimeError('SNMP WALK failed: %s' % error.prettyPrint())
+        var_bind_table = list()
+        for error_indication, error, _, var_bind in walk_queries:
+            if error_indication:
+                raise RuntimeError('SNMP WALK failed: %s' % error_indication)
+            if error != 0:
+                raise RuntimeError('SNMP WALK failed: %s' % error.prettyPrint())
+            var_bind_table.append(var_bind)
 
         oids = list()
         for var_bind_table_row in var_bind_table:
             oid, obj = var_bind_table_row[0]
-            oid = ''.join(('.', str(oid)))
-            if obj.isSuperTypeOf(rfc1902.ObjectIdentifier()):
-                obj = ''.join(('.', str(obj)))
+            if pretty:
+                oid = oid.prettyPrint()
             else:
-                obj = obj.prettyOut(obj)
-            self._info('%s: %s' % (oid, obj))
+                oid = utils.format_oid(oid)
+            obj=utils.format_value(obj)
             oids.append((oid, obj))
 
         return oids
@@ -568,7 +591,7 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_octetstring(value)
-        self.set(oid, value, idx)
+        return self.set(oid, value, idx)
 
     def set_integer(self, oid, value, idx=(0,)):
         """Does a SNMP SET request after converting the value to an
@@ -579,7 +602,7 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_integer(value)
-        self.set(oid, value, idx)
+        return self.set(oid, value, idx)
 
     def set_integer32(self, oid, value, idx=(0,)):
         """Does a SNMP SET request after converting the value to an
@@ -589,7 +612,7 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_integer32(value)
-        self.set(oid, value, idx)
+        return self.set(oid, value, idx)
 
     def set_counter32(self, oid, value, idx=(0,)):
         """Does a SNMP SET request after converting the value to a
@@ -599,7 +622,7 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_counter32(value)
-        self.set(oid, value, idx)
+        return self.set(oid, value, idx)
 
     def set_counter64(self, oid, value, idx=(0,)):
         """Does a SNMP SET request after converting the value to a
@@ -609,7 +632,7 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_counter64(value)
-        self.set(oid, value, idx)
+        return self.set(oid, value, idx)
 
     def set_gauge32(self, oid, value, idx=(0,)):
         """Does a SNMP SET request after converting the value to a
@@ -619,7 +642,7 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_gauge32(value)
-        self.set(oid, value, idx)
+        return self.set(oid, value, idx)
 
     def set_unsigned32(self, oid, value, idx=(0,)):
         """Does a SNMP SET request after converting the value to a
@@ -629,7 +652,7 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_unsigned32(value)
-        self.set(oid, value, idx)
+        return self.set(oid, value, idx)
 
     def set_timeticks(self, oid, value, idx=(0,)):
         """Does a SNMP SET request after converting the value to a
@@ -639,7 +662,7 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_timeticks(value)
-        self.set(oid, value, idx)
+        return self.set(oid, value, idx)
 
     def set_ip_address(self, oid, value, idx=(0,)):
         """Does a SNMP SET request after converting the value to an
@@ -657,31 +680,4 @@ class SnmpLibrary(_Traps):
         """
 
         value = self.convert_to_ip_address(value)
-        self.set(oid, value, idx)
-
-    def _warn(self, msg):
-        self._log(msg, 'WARN')
-
-    def _info(self, msg):
-        self._log(msg, 'INFO')
-
-    def _debug(self, msg):
-        self._log(msg, 'DEBUG')
-
-    def _log(self, msg, level=None):
-        self._is_valid_log_level(level, raise_if_invalid=True)
-        msg = msg.strip()
-        if level is None:
-            level = self._default_log_level
-        if msg != '':
-            print('*%s* %s' % (level.upper(), msg))
-
-    def _is_valid_log_level(self, level, raise_if_invalid=False):
-        if level is None:
-            return True
-        if utils.is_string(level) and \
-                level.upper() in ['TRACE', 'DEBUG', 'INFO', 'WARN', 'HTML']:
-            return True
-        if not raise_if_invalid:
-            return False
-        raise RuntimeError("Invalid log level '%s'" % level)
+        return self.set(oid, value, idx)
